@@ -5,10 +5,12 @@ generation, flaky test analysis, and Jira/Outlook integrations.
 """
 import os
 import io
+from functools import lru_cache
+
 import pandas as pd
 import requests
 from requests.auth import HTTPBasicAuth
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -30,6 +32,7 @@ JIRA_EMAIL = os.getenv("JIRA_EMAIL")
 JIRA_API_TOKEN = os.getenv("JIRA_API_TOKEN")
 JIRA_PROJECT_KEY = os.getenv("JIRA_PROJECT_KEY")
 COLLECTION_NAME = "qa_knowledge"
+JIRA_TIMEOUT_SECONDS = 15
 
 app = FastAPI(title="QA Buddy Pro API")
 
@@ -42,11 +45,74 @@ app.add_middleware(
 
 print("Loading embedding model...")
 embed_model = SentenceTransformer("all-MiniLM-L6-v2")
-qdrant = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
-groq_client = Groq(api_key=GROQ_API_KEY)
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-jira_auth = HTTPBasicAuth(JIRA_EMAIL, JIRA_API_TOKEN)
 print("Backend ready.")
+
+
+def _require_env(**values):
+    """Raise a clear 503 instead of crashing when a service isn't configured."""
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Server is missing configuration: {', '.join(missing)}",
+        )
+
+
+# External clients are created on first use, so the server (and /api/health)
+# still starts when a secret is missing, and only the affected endpoints fail.
+@lru_cache(maxsize=1)
+def _qdrant_client():
+    _require_env(QDRANT_URL=QDRANT_URL)
+    return QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+
+
+@lru_cache(maxsize=1)
+def _groq_client():
+    _require_env(GROQ_API_KEY=GROQ_API_KEY)
+    return Groq(api_key=GROQ_API_KEY)
+
+
+@lru_cache(maxsize=1)
+def _supabase_client():
+    _require_env(SUPABASE_URL=SUPABASE_URL, SUPABASE_KEY=SUPABASE_KEY)
+    return create_client(SUPABASE_URL, SUPABASE_KEY)
+
+
+def _jira_auth():
+    _require_env(
+        JIRA_BASE_URL=JIRA_BASE_URL,
+        JIRA_EMAIL=JIRA_EMAIL,
+        JIRA_API_TOKEN=JIRA_API_TOKEN,
+    )
+    return HTTPBasicAuth(JIRA_EMAIL, JIRA_API_TOKEN)
+
+
+def _jira_request(method: str, url: str, **kwargs) -> dict:
+    """Call Jira and turn failures into readable API errors."""
+    try:
+        resp = requests.request(
+            method,
+            url,
+            auth=_jira_auth(),
+            headers={"Accept": "application/json"},
+            timeout=JIRA_TIMEOUT_SECONDS,
+            **kwargs,
+        )
+    except requests.Timeout:
+        raise HTTPException(status_code=504, detail="Jira did not respond in time.")
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Could not reach Jira: {exc}")
+
+    if resp.status_code == 404:
+        raise HTTPException(status_code=404, detail="Jira issue not found.")
+    if resp.status_code in (401, 403):
+        raise HTTPException(status_code=502, detail="Jira rejected the credentials.")
+    if not resp.ok:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Jira returned an error ({resp.status_code}): {resp.text[:300]}",
+        )
+    return resp.json()
 
 
 class RagQuery(BaseModel):
@@ -83,7 +149,7 @@ def health():
 def rag_query(req: RagQuery):
     query_vector = embed_model.encode(req.question).tolist()
 
-    results = qdrant.search(
+    results = _qdrant_client().search(
         collection_name=COLLECTION_NAME,
         query_vector=query_vector,
         limit=3,
@@ -91,7 +157,7 @@ def rag_query(req: RagQuery):
     context_items = [r.payload["text"] for r in results]
     context_text = "\n".join(f"- {item}" for item in context_items)
 
-    completion = groq_client.chat.completions.create(
+    completion = _groq_client().chat.completions.create(
         model=GROQ_MODEL,
         messages=[
             {
@@ -115,14 +181,14 @@ def rag_query(req: RagQuery):
 @app.post("/api/test-plan")
 def generate_test_plan(req: TestPlanRequest):
     query_vector = embed_model.encode(req.requirement).tolist()
-    results = qdrant.search(
+    results = _qdrant_client().search(
         collection_name=COLLECTION_NAME,
         query_vector=query_vector,
         limit=3,
     )
     context_text = "\n".join(f"- {r.payload['text']}" for r in results)
 
-    completion = groq_client.chat.completions.create(
+    completion = _groq_client().chat.completions.create(
         model=GROQ_MODEL,
         messages=[
             {
@@ -141,7 +207,7 @@ def generate_test_plan(req: TestPlanRequest):
     )
     plan = completion.choices[0].message.content
 
-    supabase.table("test_plans").insert({
+    _supabase_client().table("test_plans").insert({
         "requirement": req.requirement,
         "generated_plan": plan,
         "source": "manual",
@@ -153,14 +219,14 @@ def generate_test_plan(req: TestPlanRequest):
 @app.post("/api/test-cases")
 def generate_test_cases(req: TestCaseRequest):
     query_vector = embed_model.encode(req.requirement).tolist()
-    results = qdrant.search(
+    results = _qdrant_client().search(
         collection_name=COLLECTION_NAME,
         query_vector=query_vector,
         limit=3,
     )
     context_text = "\n".join(f"- {r.payload['text']}" for r in results)
 
-    completion = groq_client.chat.completions.create(
+    completion = _groq_client().chat.completions.create(
         model=GROQ_MODEL,
         messages=[
             {
@@ -179,7 +245,7 @@ def generate_test_cases(req: TestCaseRequest):
     )
     cases = completion.choices[0].message.content
 
-    supabase.table("test_cases").insert({
+    _supabase_client().table("test_cases").insert({
         "requirement": req.requirement,
         "generated_cases": cases,
         "source": "manual",
@@ -190,7 +256,18 @@ def generate_test_cases(req: TestCaseRequest):
 
 @app.post("/api/flaky-analyzer")
 def analyze_flaky_tests(req: FlakyAnalysisRequest):
-    df = pd.read_csv(io.StringIO(req.csv_text))
+    try:
+        df = pd.read_csv(io.StringIO(req.csv_text))
+    except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read the CSV: {exc}")
+
+    missing_cols = {"test_name", "status"} - set(df.columns)
+    if missing_cols:
+        raise HTTPException(
+            status_code=400,
+            detail=f"CSV is missing required column(s): {', '.join(sorted(missing_cols))}",
+        )
+
     grouped = df.groupby("test_name")["status"].apply(list)
 
     results = []
@@ -215,7 +292,7 @@ def analyze_flaky_tests(req: FlakyAnalysisRequest):
     summary = "No flaky tests detected."
     if flaky_tests:
         flaky_names = ", ".join(r["test_name"] for r in flaky_tests)
-        completion = groq_client.chat.completions.create(
+        completion = _groq_client().chat.completions.create(
             model=GROQ_MODEL,
             messages=[
                 {
@@ -234,7 +311,7 @@ def analyze_flaky_tests(req: FlakyAnalysisRequest):
         )
         summary = completion.choices[0].message.content
 
-    supabase.table("flaky_analysis_runs").insert({
+    _supabase_client().table("flaky_analysis_runs").insert({
         "total_tests": len(results),
         "flaky_count": len(flaky_tests),
         "summary": summary,
@@ -266,9 +343,7 @@ def _adf_to_text(adf: dict) -> str:
 @app.post("/api/jira/fetch-issue")
 def jira_fetch_issue(req: JiraFetchRequest):
     url = f"{JIRA_BASE_URL}/rest/api/3/issue/{req.issue_key}"
-    resp = requests.get(url, auth=jira_auth, headers={"Accept": "application/json"})
-    resp.raise_for_status()
-    data = resp.json()
+    data = _jira_request("GET", url)
     fields = data["fields"]
 
     result = {
@@ -278,7 +353,7 @@ def jira_fetch_issue(req: JiraFetchRequest):
         "status": fields.get("status", {}).get("name", ""),
     }
 
-    supabase.table("jira_sync_log").insert({
+    _supabase_client().table("jira_sync_log").insert({
         "direction": "pull",
         "jira_key": data["key"],
         "action_detail": "fetched ticket for test plan/case generation",
@@ -289,6 +364,7 @@ def jira_fetch_issue(req: JiraFetchRequest):
 
 @app.post("/api/jira/create-bug")
 def jira_create_bug(req: JiraCreateBugRequest):
+    _require_env(JIRA_PROJECT_KEY=JIRA_PROJECT_KEY)
     url = f"{JIRA_BASE_URL}/rest/api/3/issue"
     payload = {
         "fields": {
@@ -304,11 +380,9 @@ def jira_create_bug(req: JiraCreateBugRequest):
             "issuetype": {"name": "Bug"},
         }
     }
-    resp = requests.post(url, auth=jira_auth, json=payload, headers={"Accept": "application/json"})
-    resp.raise_for_status()
-    data = resp.json()
+    data = _jira_request("POST", url, json=payload)
 
-    supabase.table("jira_sync_log").insert({
+    _supabase_client().table("jira_sync_log").insert({
         "direction": "push",
         "jira_key": data["key"],
         "action_detail": "created bug report",

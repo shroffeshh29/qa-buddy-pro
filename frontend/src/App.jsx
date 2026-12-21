@@ -8,6 +8,34 @@ import {
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000'
 
+// POST JSON to the backend and throw a readable error when the request fails,
+// so the UI shows the problem instead of crashing on a missing field.
+async function postJson(path, body) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  let data = null
+  try {
+    data = await res.json()
+  } catch {
+    // Non-JSON response (e.g. a proxy error page); handled below.
+  }
+  if (!res.ok) {
+    const detail = data && data.detail
+    const message =
+      typeof detail === 'string'
+        ? detail
+        : Array.isArray(detail)
+          ? detail.map((d) => d.msg).join('; ')
+          : `Request failed with status ${res.status}`
+    throw new Error(message)
+  }
+  if (!data) throw new Error('The server returned an unexpected response.')
+  return data
+}
+
 const TOOLS = [
   {
     id: 'rag',
@@ -82,52 +110,28 @@ export default function App() {
     setFlakyResults(null)
     try {
       if (activeTab === 'rag') {
-        const res = await fetch(`${API_BASE}/api/rag-query`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ question: input }),
-        })
-        const data = await res.json()
+        const data = await postJson('/api/rag-query', { question: input })
         setOutput({ text: data.answer, sources: data.context_used || [] })
       } else if (activeTab === 'plan') {
-        const res = await fetch(`${API_BASE}/api/test-plan`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ requirement: input }),
-        })
-        const data = await res.json()
+        const data = await postJson('/api/test-plan', { requirement: input })
         setOutput({ text: data.plan })
       } else if (activeTab === 'cases') {
-        const res = await fetch(`${API_BASE}/api/test-cases`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ requirement: input }),
-        })
-        const data = await res.json()
+        const data = await postJson('/api/test-cases', { requirement: input })
         setOutput({ text: data.cases })
       } else if (activeTab === 'flaky') {
-        const res = await fetch(`${API_BASE}/api/flaky-analyzer`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ csv_text: input }),
-        })
-        const data = await res.json()
-        setFlakyResults(data)
+        const data = await postJson('/api/flaky-analyzer', { csv_text: input })
+        setFlakyResults({ results: data.results || [], summary: data.summary || '' })
       } else if (activeTab === 'jira') {
-        const res = await fetch(`${API_BASE}/api/jira/fetch-issue`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ issue_key: input }),
-        })
-        const data = await res.json()
+        const data = await postJson('/api/jira/fetch-issue', { issue_key: input.trim() })
         setOutput({
           text: `### ${data.key}: ${data.summary}\n\n**Status:** ${data.status}\n\n${data.description}`,
         })
       }
     } catch (err) {
       setOutput({ text: `**Error:** ${err.message}` })
+    } finally {
+      setLoading(false)
     }
-    setLoading(false)
   }
 
   return (
@@ -273,7 +277,7 @@ export default function App() {
 
           {!loading && output && (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm animate-fadeIn space-y-5">
-              <div className="prose-sm max-w-none dark:prose-invert prose-headings:text-accent-dark dark:prose-headings:text-accent-light prose-strong:text-highlight prose-table:text-xs">
+              <div className="prose prose-sm max-w-none dark:prose-invert prose-headings:text-accent-dark dark:prose-headings:text-accent-light prose-strong:text-highlight prose-table:text-xs">
                 <ReactMarkdown remarkPlugins={[remarkGfm]}>{output.text}</ReactMarkdown>
               </div>
               {output.sources && output.sources.length > 0 && (
@@ -330,7 +334,7 @@ export default function App() {
                   </tbody>
                 </table>
               </div>
-              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 prose-sm dark:prose-invert max-w-none">
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 prose prose-sm dark:prose-invert max-w-none">
                 <ReactMarkdown remarkPlugins={[remarkGfm]}>{flakyResults.summary}</ReactMarkdown>
               </div>
             </div>
